@@ -1,33 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ChessBoard } from './ChessBoard';
 import { GameHUD } from './GameHUD';
 import CheckmateModal from './CheckmateModal';
-import { PromotionModal } from './PromotionModal';
 import { useGameState } from '../hooks/useGameState';
 import { useAnalytics } from '../hooks/useAnalytics';
-import { usePerformance } from '../hooks/usePerformance';
-import { handlePassAction } from '../utils/gameState';
-import { isCheckmate, isInCheck, getAllLegalMoves } from '../utils/chessLogic';
+import { isCheckmate, isInCheck } from '../utils/chessLogic';
 import { getBestAction, AIDifficulty } from '../utils/aiOpponentV2';
 import { captureError, addBreadcrumb } from '../utils/sentry';
 import { toast } from 'sonner';
-import posthog from 'posthog-js';
-import { enumerateActions } from '../utils/actionEnumerator';
-import { PieceType } from '../data/pieceTypes';
-
-
-const DEPTH_CONFIG: Record<AIDifficulty, number> = {
-  easy: 1,
-  medium: 2,
-  hard: 3,
-  expert: 4
-};
-
-const trackEvent = (event: string, props: any) => {
-  posthog.capture(event, props);
-};
-
-
 
 interface GameScreenProps {
   onBack: () => void;
@@ -35,29 +15,28 @@ interface GameScreenProps {
   aiDifficulty?: AIDifficulty;
 }
 
-export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, aiDifficulty = 'medium' }) => {
-  const { gameState, selectPiece, makeMove, resetGame, selectionVersion } = useGameState();
+export const GameScreen: React.FC<GameScreenProps> = ({
+  onBack,
+  vsAI = false,
+  aiDifficulty = 'medium',
+}) => {
+  const { gameState, selectPiece, makeMove, applyDirectMove, applyPass, resetGame } = useGameState();
   const { trackGameStart, trackGameEnd } = useAnalytics();
-  const { fps } = usePerformance();
-
 
   const [showCheckmateModal, setShowCheckmateModal] = useState(false);
   const [winner, setWinner] = useState<'white' | 'black' | null>(null);
   const [gameMode, setGameMode] = useState<'STANDARD' | 'ANNIHILATION'>('STANDARD');
   const [ratedLocked, setRatedLocked] = useState(false);
   const [isAIThinking, setIsAIThinking] = useState(false);
-  const [aiThinkingStart, setAiThinkingStart] = useState<number | null>(null);
-  const [showSlowAIWarning, setShowSlowAIWarning] = useState(false);
   const [startTime] = useState(Date.now());
+  const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-
-  // Track game start
   useEffect(() => {
     trackGameStart(vsAI ? 'ai' : 'multiplayer', vsAI ? aiDifficulty : undefined);
     addBreadcrumb('Game started', 'game', { vsAI, aiDifficulty, gameMode });
   }, []);
 
-  // Check for checkmate
+  // Check for checkmate or annihilation win
   useEffect(() => {
     if (gameMode === 'STANDARD') {
       const currentPlayer = gameState.currentPlayer;
@@ -67,128 +46,102 @@ export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, ai
         setShowCheckmateModal(true);
       }
     } else if (gameMode === 'ANNIHILATION') {
-      const whitePieces = gameState.board.flat().filter(p => p && p.player === 'white');
-      const blackPieces = gameState.board.flat().filter(p => p && p.player === 'black');
-      
+      const whitePieces = gameState.board.flat().filter((p) => p && p.player === 'white');
+      const blackPieces = gameState.board.flat().filter((p) => p && p.player === 'black');
+
       if (whitePieces.length === 0) {
-        alert('Black wins by Annihilation!');
+        toast.info('Black wins by Annihilation!');
         resetGame();
         onBack();
       } else if (blackPieces.length === 0) {
-        alert('White wins by Annihilation!');
+        toast.info('White wins by Annihilation!');
         resetGame();
         onBack();
       }
     }
-  }, [gameState.board, gameState.currentPlayer, gameMode]);
+  }, [gameState.board, gameState.currentPlayer, gameMode, resetGame, onBack]);
 
-  // AI move with strict phase gating
+  // Clean, cancellation-safe AI turn execution (zero stale closures)
   useEffect(() => {
-    // CRITICAL: AI only runs when phase === 'PLAYING'
-    if (gameState.phase !== 'PLAYING') {
+    if (aiTimerRef.current) {
+      clearTimeout(aiTimerRef.current);
+      aiTimerRef.current = null;
+    }
+
+    if (!vsAI || gameState.phase !== 'PLAYING' || gameState.currentPlayer !== 'black' || showCheckmateModal) {
       setIsAIThinking(false);
-      setShowSlowAIWarning(false);
       return;
     }
 
-    if (vsAI && gameState.currentPlayer === 'black' && !showCheckmateModal && !isAIThinking) {
-      setIsAIThinking(true);
-      setAiThinkingStart(Date.now());
-      setShowSlowAIWarning(false);
-      
-      addBreadcrumb('AI thinking started', 'ai', { difficulty: aiDifficulty, phase: gameState.phase });
-      
-      // 6s watchdog for slow AI warning
-      const watchdog = setTimeout(() => {
-        setShowSlowAIWarning(true);
-        addBreadcrumb('AI taking longer than usual', 'warning', { difficulty: aiDifficulty });
-        trackEvent('ai_watchdog_triggered', { difficulty: aiDifficulty });
-      }, 6000);
-      
-      setTimeout(() => {
-        try {
-          // Use minimax algorithm to get best action
-          const bestAction = getBestAction(
-            gameState.board, 
-            'black', 
-            aiDifficulty, 
-            gameMode, 
-            gameState
-          );
-          
-          // Handle different action types
-          if (bestAction.type === 'PASS') {
-            toast.info('AI passes - no legal moves');
-            const newState = handlePassAction(gameState);
-            trackEvent('pass_turn', { player: 'black', mode: gameMode });
-            setIsAIThinking(false);
-            setShowSlowAIWarning(false);
-            clearTimeout(watchdog);
-            return;
-          }
-          
-          if (bestAction.type === 'TERMINAL') {
-            // AI detected checkmate/stalemate
-            if (bestAction.result === 'DRAW_STALEMATE') {
-              toast.info('Stalemate - Draw!');
-            } else {
-              toast.success('Checkmate! You win!');
-              setWinner('white');
-              setShowCheckmateModal(true);
-            }
-            setIsAIThinking(false);
-            setShowSlowAIWarning(false);
-            clearTimeout(watchdog);
-            return;
-          }
-          
-          if (bestAction.type === 'MOVE' && bestAction.from && bestAction.to) {
-            // Execute the best move found by minimax
-            selectPiece(bestAction.from);
-            setTimeout(() => {
-              makeMove(bestAction.to!);
-              setIsAIThinking(false);
-              setShowSlowAIWarning(false);
-              
-              const thinkTime = Date.now() - (aiThinkingStart || Date.now());
-              trackEvent('ai_move_completed', { 
-                difficulty: aiDifficulty, 
-                thinkTime,
-                depth: DEPTH_CONFIG[aiDifficulty]
-              });
-            }, 300);
-          } else {
-            // Fallback: no valid move found
-            toast.error('AI could not find a valid move');
-            setIsAIThinking(false);
-            setShowSlowAIWarning(false);
-          }
+    setIsAIThinking(true);
+    let cancelled = false;
 
-        } catch (error) {
-          captureError(error as Error);
+    aiTimerRef.current = setTimeout(() => {
+      if (cancelled) return;
+      try {
+        const bestAction = getBestAction(
+          gameState.board,
+          'black',
+          aiDifficulty,
+          gameMode,
+          gameState
+        );
+
+        if (cancelled) return;
+
+        if (bestAction.type === 'PASS') {
+          toast.info('AI passes — no legal moves');
+          applyPass();
           setIsAIThinking(false);
-          setShowSlowAIWarning(false);
+          return;
         }
-        clearTimeout(watchdog);
-      }, 500);
-    }
 
-  }, [gameState.currentPlayer, gameState.phase, gameState.board, vsAI, showCheckmateModal, isAIThinking, gameMode]);
+        if (bestAction.type === 'TERMINAL') {
+          if (bestAction.result === 'DRAW_STALEMATE') {
+            toast.info('Stalemate — Draw!');
+          } else {
+            toast.success('Checkmate! You win!');
+            setWinner('white');
+            setShowCheckmateModal(true);
+          }
+          setIsAIThinking(false);
+          return;
+        }
 
+        if (bestAction.type === 'MOVE' && bestAction.from && bestAction.to) {
+          applyDirectMove(bestAction.from, bestAction.to);
+          setIsAIThinking(false);
+        } else {
+          toast.info('No legal moves remaining.');
+          setIsAIThinking(false);
+        }
+      } catch (error) {
+        captureError(error as Error);
+        setIsAIThinking(false);
+      }
+    }, 350);
 
-  // Clear AI thinking on phase change
-  useEffect(() => {
-    if (gameState.phase !== 'PLAYING') {
-      setIsAIThinking(false);
-      setShowSlowAIWarning(false);
-      addBreadcrumb('phase_changed', 'game', { phase: gameState.phase });
-    }
-  }, [gameState.phase]);
-
-
+    return () => {
+      cancelled = true;
+      if (aiTimerRef.current) {
+        clearTimeout(aiTimerRef.current);
+        aiTimerRef.current = null;
+      }
+    };
+  }, [
+    gameState.turnCount,
+    gameState.currentPlayer,
+    gameState.phase,
+    vsAI,
+    aiDifficulty,
+    showCheckmateModal,
+    gameMode,
+    applyDirectMove,
+    applyPass,
+  ]);
 
   const handleSquareClick = (position: { row: number; col: number }) => {
-    if (vsAI && gameState.currentPlayer === 'black') return;
+    if (vsAI && (gameState.currentPlayer === 'black' || isAIThinking)) return;
     if (gameState.selectedPiece) {
       makeMove(position);
     } else {
@@ -198,8 +151,7 @@ export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, ai
 
   const handleEndGame = () => {
     const duration = Math.floor((Date.now() - startTime) / 1000);
-    trackGameEnd('checkmate', duration);
-    addBreadcrumb('Game ended', 'game', { winner, duration, gameMode });
+    trackGameEnd('checkmate', duration, vsAI ? 'ai' : 'multiplayer');
     setShowCheckmateModal(false);
     toast.success(`${winner === 'white' ? 'White' : 'Black'} wins by Checkmate!`);
     resetGame();
@@ -210,21 +162,11 @@ export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, ai
     setGameMode('ANNIHILATION');
     setRatedLocked(true);
     setShowCheckmateModal(false);
-    addBreadcrumb('Switched to Annihilation Mode', 'game', { gameMode: 'ANNIHILATION' });
-    toast.info('Continuing in Annihilation Mode - Rated result locked');
+    toast.info('Continuing in Annihilation Mode');
   };
 
-
   return (
-    <div 
-      className="min-h-screen bg-slate-950 text-white p-4 md:p-8"
-      style={{
-        backgroundImage: 'url(https://d64gsuwffb70l.cloudfront.net/692882eb99f976efc05a81c4_1764262782709_b773fe31.webp)',
-        backgroundSize: 'cover',
-        backgroundPosition: 'center',
-        backgroundAttachment: 'fixed'
-      }}
-    >
+    <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-950 via-slate-950 to-black text-white p-4 md:p-8">
       <div className="max-w-7xl mx-auto">
         <div className="flex justify-between items-center mb-4">
           <button
@@ -235,7 +177,7 @@ export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, ai
           </button>
           <div className="flex gap-2">
             {gameMode === 'ANNIHILATION' && (
-              <div className="px-4 py-2 bg-purple-600/80 backdrop-blur-sm rounded-lg border border-purple-400/50">
+              <div className="px-4 py-2 bg-purple-600/80 backdrop-blur-sm rounded-lg border border-purple-400/50 text-sm">
                 Annihilation Mode
               </div>
             )}
@@ -245,24 +187,18 @@ export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, ai
               </div>
             )}
             {isInCheck(gameState.board, gameState.currentPlayer) && gameMode === 'STANDARD' && (
-              <div className="px-4 py-2 bg-red-600/80 backdrop-blur-sm rounded-lg border border-red-400/50 animate-pulse">
+              <div className="px-4 py-2 bg-red-600/80 backdrop-blur-sm rounded-lg border border-red-400/50 animate-pulse text-sm">
                 Check!
               </div>
             )}
-            {showSlowAIWarning && (
-              <div className="px-4 py-2 bg-orange-600/80 backdrop-blur-sm rounded-lg border border-orange-400/50 animate-pulse">
-                AI taking longer than usual...
-              </div>
-            )}
           </div>
-
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
           <div className="lg:col-span-2">
             <ChessBoard gameState={gameState} onSquareClick={handleSquareClick} />
           </div>
-          
+
           <div>
             <GameHUD gameState={gameState} onReset={resetGame} isAIThinking={isAIThinking} />
           </div>
@@ -273,7 +209,7 @@ export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, ai
         <CheckmateModal
           isOpen={showCheckmateModal}
           winner={winner}
-          isRated={true}
+          isRated={false}
           onEndGame={handleEndGame}
           onContinue={handleContinue}
         />
@@ -281,4 +217,3 @@ export const GameScreen: React.FC<GameScreenProps> = ({ onBack, vsAI = false, ai
     </div>
   );
 };
-
